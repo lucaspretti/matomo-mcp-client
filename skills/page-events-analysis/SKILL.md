@@ -69,28 +69,17 @@ Provide a summary with:
 - Flag months with unusual spikes or drops
 - If usage rate is very low or very high, call it out
 
-## Fallback when segments return zero
+## When a device-filtered call returns zeros
 
-If a `device`-filtered call comes back with all-zero metrics while the same
-query without `device` returns normal numbers, the Matomo server is refusing
-to aggregate the segment for this API token (it lacks `process_new_segment`
-or the segment isn't pre-archived). Do not claim "no mobile traffic" — that's
-almost never the real answer.
+All-zero metrics for a `device` filter, while the same query without it has
+numbers, are almost never "no mobile traffic". Follow the section "Fallback
+when segments return zero" of the `discover-sites` skill
+(`/matomo-analytics:discover-sites`), the one copy of those steps.
 
-Try these in order:
-
-1. **Switch to `matomo_count_visits_by_segment`.** It uses the Live API
-   under the hood (no archiving required) and accepts the same `device`
-   shortcut plus an optional `urlPattern` for the page filter. For per-URL
-   mobile slicing:
-   `{siteId, period, date, device: "mobile", urlPattern: "bulletin/download"}`
-   Returns `{visits, byDevice, byCountryTop10, actionHitsOnPattern}`.
-   For per-language breakdown, call `matomo_get_last_visits` with the same
-   segment and iterate `actionDetails[].url` client-side (strip ISO lang
-   prefix with regex `/^/([a-z]{2})/...`).
-2. **Check `matomo_list_segments`** to find saved segments on the instance.
-   Any segment with `auto_archive=1` is pre-archived and will always return
-   real numbers when you reference its `definition` string in `segment`.
-3. **Open the Matomo UI in a logged-in browser session** as a last resort.
-4. **Longer-term fix**: ask the Matomo admin to grant
-   `process_new_segment` on the token or pre-archive common segments.
+For this skill, `matomo_count_visits_by_segment` also takes an optional
+`urlPattern` for the page filter: `{siteId, period, date, device: "mobile",
+urlPattern: "bulletin/download"}` returns `{visits, byDevice, byCountryTop10,
+actionHitsOnPattern}`. For a per-language breakdown, call
+`matomo_get_last_visits` with the same segment and iterate
+`actionDetails[].url` client-side (strip the ISO language prefix with the
+regex `/^/([a-z]{2})/...`).

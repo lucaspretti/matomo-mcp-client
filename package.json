@@ -2,6 +2,9 @@
   "name": "matomo-mcp-client",
   "version": "1.8.18",
   "main": "matomo-mcp-client.js",
+  "scripts": {
+    "test": "node scripts/check-skills.mjs"
+  },
   "type": "module",
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.29.0",
