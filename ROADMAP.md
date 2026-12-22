@@ -229,8 +229,10 @@ remote HTTP transport and several clients favour it for easier deployment.
 
 ## Non-goals (for now)
 
-- **Write operations.** Matomo's reporting API is read-only by design; sites
-  and users management is out of scope for this client.
+- **Write operations outside Tag Manager.** Matomo's reporting API is read-only
+  by design; sites and users management is out of scope for this client. The Tag
+  Manager tools (#63) write, but only when `MATOMO_TM_ACCESS` allows it.
 - **Multi-instance Matomo.** One server = one Matomo host. If you need
-  multiple, run multiple instances.
+  multiple, run multiple instances. The one exception is the optional source
+  server of the Tag Manager tools (#63), which is only ever read.
 - **BI-style joins across tools.** LLM does that; the server stays thin.

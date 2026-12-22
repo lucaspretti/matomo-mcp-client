@@ -3,6 +3,9 @@
   "version": "1.8.20",
   "main": "matomo-mcp-client.js",
   "type": "module",
+  "scripts": {
+    "test": "node --test"
+  },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.29.0",
     "node-fetch": "^3.3.2"

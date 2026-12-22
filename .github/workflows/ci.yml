@@ -25,6 +25,7 @@ jobs:
           node-version: ${{ matrix.node-version }}
       - run: npm ci
       - run: node --check matomo-mcp-client.js
+      - run: npm test
       - name: Verify server starts
         run: |
           MATOMO_HOST=https://example.com MATOMO_TOKEN_AUTH=test node matomo-mcp-client.js &

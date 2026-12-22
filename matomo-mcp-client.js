@@ -3,11 +3,8 @@
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
-import fetch from 'node-fetch';
-import https from 'node:https';
-
-// Allow self-signed certificates (common for internal servers)
-const httpsAgent = new https.Agent({ rejectUnauthorized: false });
+import { buildBulkParams, createMatomoClient, isReadMethod } from './matomo-api.js';
+import { ACCESS_LEVELS, createTagManager } from './tag-manager.js';
 
 // Configuration from arguments or environment variables
 const args = process.argv.slice(2);
@@ -32,8 +29,22 @@ const config = {
 
     retryDelay: parseInt(args.find(arg => arg.startsWith('--retry-delay='))?.split('=')[1]) ||
         parseInt(process.env.RETRY_DELAY) ||
-        1000
+        1000,
+
+    // Tag Manager: what may be written, and where. Environment only, so that a
+    // tool call can never change it.
+    tmAccess: process.env.MATOMO_TM_ACCESS || 'read',
+    tmSites: list(process.env.MATOMO_TM_SITES).map(Number),
+    tmAllowTypes: list(process.env.MATOMO_TM_ALLOW_TYPES),
+
+    // Optional second server, only ever read: the source of a comparison or copy
+    sourceHost: process.env.MATOMO_SOURCE_HOST,
+    sourceToken: process.env.MATOMO_SOURCE_TOKEN_AUTH
 };
+
+function list(value) {
+    return (value || '').split(',').map(item => item.trim()).filter(Boolean);
+}
 
 // Configuration validation
 function validateConfig() {
@@ -55,6 +66,18 @@ function validateConfig() {
         }
     }
 
+    if (!ACCESS_LEVELS.includes(config.tmAccess)) {
+        errors.push(`MATOMO_TM_ACCESS must be one of ${ACCESS_LEVELS.join(', ')}`);
+    }
+
+    if (config.tmSites.some(site => !Number.isInteger(site) || site < 1)) {
+        errors.push('MATOMO_TM_SITES must be a comma-separated list of site IDs');
+    }
+
+    if (Boolean(config.sourceHost) !== Boolean(config.sourceToken)) {
+        errors.push('MATOMO_SOURCE_HOST and MATOMO_SOURCE_TOKEN_AUTH go together');
+    }
+
     return errors;
 }
 
@@ -63,83 +86,27 @@ console.error('Matomo MCP Server configuration:', {
     matomoToken: config.matomoToken ? '***' : 'NOT SET',
     defaultSiteId: config.defaultSiteId,
     timeout: config.timeout,
-    retryCount: config.retryCount
+    retryCount: config.retryCount,
+    tagManagerAccess: config.tmAccess,
+    tagManagerSites: config.tmSites,
+    sourceHost: config.sourceHost || 'NOT SET'
 });
 
 // ============================================================================
 // MATOMO API CLIENT
 // ============================================================================
 
-async function callMatomoAPI(method, params = {}) {
-    const baseUrl = config.matomoHost.replace(/\/$/, '');
-    const url = `${baseUrl}/index.php`;
-    const requestId = `matomo-${method}-${Date.now()}`;
+const connection = { timeout: config.timeout, retryCount: config.retryCount, retryDelay: config.retryDelay };
+const callMatomoAPI = createMatomoClient({ host: config.matomoHost || '', token: config.matomoToken, ...connection });
 
-    const body = new URLSearchParams({
-        module: 'API',
-        method: method,
-        format: 'JSON',
-        token_auth: config.matomoToken,
-        ...params
-    });
-
-    console.error(`[${requestId}] Calling Matomo API: ${method}`);
-
-    let lastError;
-
-    for (let attempt = 1; attempt <= config.retryCount; attempt++) {
-        try {
-            const controller = new AbortController();
-            const timeoutId = setTimeout(() => controller.abort(), config.timeout);
-
-            const response = await fetch(url, {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/x-www-form-urlencoded',
-                    'User-Agent': 'Matomo-MCP-Server/2.0'
-                },
-                body: body,
-                agent: httpsAgent,
-                signal: controller.signal
-            });
-
-            clearTimeout(timeoutId);
-
-            if (!response.ok) {
-                const errorText = await response.text();
-                throw new Error(`HTTP ${response.status}: ${errorText.substring(0, 200)}`);
-            }
-
-            const result = await response.json();
-
-            if (result.result === 'error') {
-                throw new Error(`Matomo API error: ${result.message || 'Unknown error'}`);
-            }
-
-            return result;
-
-        } catch (error) {
-            lastError = error;
-
-            if (error.name === 'AbortError') {
-                console.error(`[${requestId}] Timeout after ${config.timeout}ms (attempt ${attempt}/${config.retryCount})`);
-            } else {
-                console.error(`[${requestId}] Attempt ${attempt}/${config.retryCount} failed: ${error.message}`);
-            }
-
-            if (error.message.includes('401') || error.message.includes('403') || error.message.includes('token_auth')) {
-                break;
-            }
-
-            if (attempt < config.retryCount) {
-                const delay = config.retryDelay * Math.pow(2, attempt - 1);
-                await new Promise(resolve => setTimeout(resolve, delay));
-            }
-        }
-    }
-
-    throw new Error(`Matomo API call failed after ${config.retryCount} attempts: ${lastError.message}`);
-}
+// The source server is read, never written, whatever its token allows.
+const sourceClient = config.sourceHost && config.sourceToken
+    ? createMatomoClient({ host: config.sourceHost, token: config.sourceToken, ...connection })
+    : undefined;
+const callSource = sourceClient && ((method, params) => {
+    if (!isReadMethod(method)) throw new Error(`Refused: ${method} on the source server, which is read only`);
+    return sourceClient(method, params);
+});
 
 // Helper to build standard response
 function jsonResponse(data) {
@@ -307,22 +274,12 @@ const toolHandlers = {
     // Bulk request: one HTTP call bundling multiple API methods. Saves N-1
     // round-trips when a skill needs several reports (traffic-report etc.).
     // `calls` is an array of {method, params?}. Returns an array of results
-    // in the same order.
+    // in the same order. Read methods only: see buildBulkParams.
     async matomo_batch(args) {
         if (!Array.isArray(args.calls) || args.calls.length === 0) {
             throw new Error('matomo_batch requires a non-empty `calls` array');
         }
-        const subParams = {};
-        args.calls.forEach((call, i) => {
-            if (!call || !call.method) {
-                throw new Error(`calls[${i}].method is required`);
-            }
-            const sub = new URLSearchParams({
-                method: call.method,
-                ...(call.params || {})
-            });
-            subParams[`urls[${i}]`] = sub.toString();
-        });
+        const subParams = buildBulkParams(args.calls);
         const data = await callMatomoAPI('API.getBulkRequest', subParams);
         return jsonResponse(data);
     },
@@ -761,7 +718,7 @@ const TOOLS = [
     // --- Bulk batching ---
     {
         name: "matomo_batch",
-        description: "Execute multiple Matomo API methods in one HTTP request via API.getBulkRequest. Great for generating multi-panel reports (e.g. traffic-report needs 6+ tools — batch them). Returns an array of results in the same order as the input `calls`.",
+        description: "Execute multiple read-only Matomo API methods in one HTTP request via API.getBulkRequest. Great for generating multi-panel reports (e.g. traffic-report needs 6+ tools — batch them). Returns an array of results in the same order as the input `calls`.",
         inputSchema: {
             type: "object",
             properties: {
@@ -834,6 +791,19 @@ const TOOLS = [
 // MCP SERVER
 // ============================================================================
 
+// Registered after the config is known to be valid
+function registerTagManager() {
+    const tagManager = createTagManager({
+        call: callMatomoAPI,
+        callSource,
+        access: config.tmAccess,
+        sites: config.tmSites,
+        allowTypes: config.tmAllowTypes
+    });
+    TOOLS.push(...tagManager.tools);
+    Object.assign(toolHandlers, tagManager.handlers);
+}
+
 const server = new Server(
     { name: 'matomo-mcp-server', version: '2.0.0' },
     { capabilities: { tools: {} } }
@@ -883,6 +853,11 @@ Environment variables:
   REQUEST_TIMEOUT           Request timeout in ms
   RETRY_COUNT               Retry attempts
   RETRY_DELAY               Initial retry delay in ms
+  MATOMO_TM_ACCESS          Tag Manager tools: read (default), draft or publish
+  MATOMO_TM_SITES           Site IDs whose containers may be written, comma-separated
+  MATOMO_TM_ALLOW_TYPES     Extra tag/trigger/variable types to accept, comma-separated
+  MATOMO_SOURCE_HOST        Second Matomo, read only, to compare with or copy from
+  MATOMO_SOURCE_TOKEN_AUTH  Token of the second Matomo
 `);
         process.exit(0);
     }
@@ -894,6 +869,8 @@ Environment variables:
         console.error('\nUse --help for usage information');
         process.exit(1);
     }
+
+    registerTagManager();
 
     console.error(`Starting Matomo MCP Server | ${config.matomoHost} | ${TOOLS.length} tools`);
 
