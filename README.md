@@ -169,7 +169,7 @@ How the writing tools stay safe:
   the tool is also marked as destructive and as needing the person's ok each time.
 - Refused: custom HTML and JavaScript, third-party tags (both can be accepted by
   type with `MATOMO_TM_ALLOW_TYPES`), and any change to where the tracker loads
-  from or sends its visits.
+  from or sends its visits, also through a variable that these use.
 - A copy keeps the target's own Matomo address and site, and saves the old draft
   as a backup version. Settings of the container itself are not copied.
 - A write is sent once, never retried. If the answer is lost, the tool reads the

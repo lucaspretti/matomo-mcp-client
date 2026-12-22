@@ -71,9 +71,12 @@ export function normalize(exported) {
     for (const trigger of exported.triggers || []) triggerName[trigger.idtrigger] = trigger.name;
     const names = ids => (ids || []).map(id => triggerName[id] || `unknown trigger ${id}`).sort();
 
-    const result = { settings: emptyMap(), tag: emptyMap(), trigger: emptyMap(), variable: emptyMap() };
+    // Tags of equal priority fire in this order, so the order is content too.
+    const tags = [...(exported.tags || [])].sort((a, b) => Number(a.priority ?? 999) - Number(b.priority ?? 999));
+
+    const result = { settings: emptyMap(), tagOrder: tags.map(tag => tag.name), tag: emptyMap(), trigger: emptyMap(), variable: emptyMap() };
     for (const key of CONTAINER_SETTINGS) result.settings[key] = canonical(exported[key]);
-    for (const tag of exported.tags || []) {
+    for (const tag of tags) {
         result.tag[tag.name] = canonical({
             type: tag.type,
             description: tag.description,
@@ -142,13 +145,37 @@ export function diff(from, to) {
             if (!Object.hasOwn(to[kind], name)) changes.removed.push({ kind, name, item });
         }
     }
+    // The order of the tags that are on both sides; a new tag shows as added.
+    const order = (side, other) => side.tagOrder.filter(name => Object.hasOwn(other.tag, name));
+    const [before, after] = [order(from, to), order(to, from)];
+    if (!same(before, after)) changes.tagOrder = { from: before, to: after };
     const settings = changedFields(from.settings, to.settings);
     if (Object.keys(settings).length) changes.containerSettings = settings;
-    const identical = !changes.added.length && !changes.removed.length && !changes.changed.length;
+    const identical = !changes.added.length && !changes.removed.length && !changes.changed.length && !changes.tagOrder;
     return { identical, ...changes };
 }
 
-const EMPTY = { settings: {}, tag: {}, trigger: {}, variable: {} };
+const EMPTY = { settings: {}, tagOrder: [], tag: {}, trigger: {}, variable: {} };
+
+function stringsIn(value) {
+    if (typeof value === 'string') return [value];
+    return value && typeof value === 'object' ? Object.values(value).flatMap(stringsIn) : [];
+}
+
+// The variables that these texts use as {{name}}, and the ones those use in turn.
+function variablesUsedBy(texts, content) {
+    const used = new Set();
+    let pending = texts;
+    while (pending.length) {
+        const found = Object.keys(content.variable).filter(name => {
+            const reference = new RegExp(`\\{\\{\\s*${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*\\}\\}`, 'i');
+            return !used.has(name) && pending.some(text => reference.test(text));
+        });
+        found.forEach(name => used.add(name));
+        pending = found.flatMap(name => stringsIn(content.variable[name]));
+    }
+    return used;
+}
 
 // ----------------------------------------------------------------------------
 // The tools
@@ -199,21 +226,28 @@ export function createTagManager({ call, callSource, access = 'read', sites = []
         return new Set([...CUSTOM_CODE_TYPES, ...flagged]);
     }
 
+    function refusedType(kind, type, custom) {
+        if (allowTypes.includes(type)) return null;
+        if (custom.has(type)) return 'runs custom code';
+        return kind === 'tag' && !ALLOWED_TAG_TYPES.includes(type) ? 'loads a third-party script' : null;
+    }
+
     // One policy for editing, copying and publishing: what may be added or
-    // changed. Removing is always allowed, and shown.
-    async function assertAllowed(changes, context, { firstRelease = false } = {}) {
+    // changed. Removing is allowed, and shown, unless something protected uses it.
+    async function assertAllowed(changes, before, after, context, { firstRelease = false } = {}) {
         const touched = [
             ...changes.added.map(entry => ({ ...entry, type: entry.item.type, isNew: true })),
             ...changes.changed
         ];
-        if (!touched.length) return;
+        if (!touched.length && !changes.removed.length) return;
         const custom = await customTypes(context);
         const problems = [];
         for (const { kind, name, type, fields, isNew } of touched) {
             const label = `${kind} "${name}" (${type})`;
-            if (!allowTypes.includes(type)) {
-                if (custom.has(type)) problems.push(`${label} runs custom code`);
-                else if (kind === 'tag' && !ALLOWED_TAG_TYPES.includes(type)) problems.push(`${label} loads a third-party script`);
+            const refused = refusedType(kind, type, custom);
+            if (refused) problems.push(`${label} ${refused}`);
+            if (kind === 'tag' && fields && fields['parameters.matomoConfig']) {
+                problems.push(`${label} would use another tracker configuration`);
             }
             if (type === CONFIG_TYPE) {
                 if (isNew && !firstRelease) problems.push(`${label} is a new tracker configuration`);
@@ -224,8 +258,25 @@ export function createTagManager({ call, callSource, access = 'read', sites = []
                 }
             }
         }
+        // Changing a variable changes everything that uses it. So the ones behind
+        // the tracker address, or inside custom code, are as protected as those.
+        const touchedVariables = [...touched, ...changes.removed].filter(entry => entry.kind === 'variable').map(entry => entry.name);
+        for (const content of firstRelease ? [] : [before, after]) {
+            const address = Object.values(content.variable)
+                .filter(item => item.type === CONFIG_TYPE)
+                .flatMap(item => PROTECTED_CONFIG.flatMap(parameter => stringsIn(item.parameters?.[parameter])));
+            const code = Object.keys(KINDS)
+                .flatMap(kind => Object.values(content[kind]).filter(item => refusedType(kind, item.type, custom)))
+                .flatMap(stringsIn);
+            const byAddress = variablesUsedBy(address, content);
+            const byCode = variablesUsedBy(code, content);
+            for (const name of touchedVariables) {
+                if (byAddress.has(name)) problems.push(`variable "${name}" is part of the tracker address or site`);
+                if (byCode.has(name)) problems.push(`variable "${name}" is used by custom code or a third-party tag`);
+            }
+        }
         if (problems.length) {
-            throw new Error(`Refused: ${problems.join('; ')}. Do this in Matomo's own interface.`);
+            throw new Error(`Refused: ${[...new Set(problems)].join('; ')}. Do this in Matomo's own interface.`);
         }
     }
 
@@ -251,6 +302,9 @@ export function createTagManager({ call, callSource, access = 'read', sites = []
             return { id: draftId, label: 'draft', isDraft: true };
         }
         const release = releaseOf(container, wanted);
+        // Matomo's preview release is the draft itself. Published as it is, every
+        // later edit of the draft would go live.
+        if (String(release?.idcontainerversion) === String(draftId)) return { id: draftId, label: 'draft', isDraft: true };
         if (release) return { id: release.idcontainerversion, label: `${release.version_name} (${wanted})` };
         if (wanted === 'live') throw new Error('This container has no live version');
         const versions = container.versions || [];
@@ -258,6 +312,12 @@ export function createTagManager({ call, callSource, access = 'read', sites = []
             versions.find(entry => String(entry.idcontainerversion) === wanted);
         if (!found) throw new Error(`Version "${wanted}" not found. Versions: ${versions.map(entry => entry.name).join(', ') || 'none'}`);
         return { id: found.idcontainerversion, label: found.name };
+    }
+
+    // Editing such a draft would change what is published.
+    function assertDraftNotPublished(container, draft) {
+        const release = (container.releases || []).find(entry => entry.environment !== 'preview' && String(entry.idcontainerversion) === String(draft.id));
+        if (release) throw new Error(`Refused: the draft itself is published to ${release.environment}, so editing it would change that`);
     }
 
     async function readContainer(reader, siteId, containerId) {
@@ -365,6 +425,7 @@ export function createTagManager({ call, callSource, access = 'read', sites = []
         const { siteId, containerId } = args;
         const container = await readContainer(call, siteId, containerId);
         const draft = resolveVersion(container, 'draft');
+        assertDraftNotPublished(container, draft);
         const before = await readVersion(call, siteId, containerId, draft.id);
         const existing = before.exported[spec.list].find(item => item.name === args.name);
 
@@ -418,7 +479,9 @@ export function createTagManager({ call, callSource, access = 'read', sites = []
         // against the policy now and against Matomo after the write.
         const expected = normalize({
             ...before.exported,
-            [spec.list]: [...before.exported[spec.list].filter(item => item !== existing), next]
+            [spec.list]: existing
+                ? before.exported[spec.list].map(item => (item === existing ? next : item))
+                : [...before.exported[spec.list], next]
         });
         const planned = diff(before.content, expected);
         if (planned.identical) return { changed: false, note: 'The draft already has these values. Nothing was written.' };
@@ -426,7 +489,7 @@ export function createTagManager({ call, callSource, access = 'read', sites = []
         const judged = existing && args.newName
             ? { added: [], removed: [], changed: [{ kind: args.kind, name: args.name, type: next.type, fields: changedFields(before.content[args.kind][args.name], expected[args.kind][next.name]) }] }
             : planned;
-        await assertAllowed(judged, container.context);
+        await assertAllowed(judged, before.content, expected, container.context);
 
         const params = {
             idSite: siteId,
@@ -489,6 +552,7 @@ export function createTagManager({ call, callSource, access = 'read', sites = []
         const source = await readSide(args.from);
         const container = await readContainer(call, siteId, containerId);
         const draft = resolveVersion(container, 'draft');
+        assertDraftNotPublished(container, draft);
         const before = await readVersion(call, siteId, containerId, draft.id);
 
         if (source.exported.context !== container.context) {
@@ -526,7 +590,7 @@ export function createTagManager({ call, callSource, access = 'read', sites = []
             ...(settings ? { containerSettingsNotCopied: settings } : {})
         };
         if (planned.identical) return { changed: false, note: 'The draft already has this configuration. Nothing was written.', ...notes };
-        await assertAllowed(planned, container.context);
+        await assertAllowed(planned, before.content, expected, container.context);
 
         const backupName = `Backup ${new Date().toISOString().slice(0, 19).replace('T', ' ')}`;
         const { error } = await writeOnce('TagManager.importContainerVersion', {
@@ -579,7 +643,7 @@ export function createTagManager({ call, callSource, access = 'read', sites = []
         if (release && changes.identical) {
             return { published: false, note: `"${target.label}" has the same content as what is on ${environment}. Nothing to publish.` };
         }
-        await assertAllowed(changes, container.context, { firstRelease: !release });
+        await assertAllowed(changes, current.content, next.content, container.context, { firstRelease: !release });
 
         // The code stands for exactly these differences. It proves that they are
         // current, not that a person agreed: the client asks the person.

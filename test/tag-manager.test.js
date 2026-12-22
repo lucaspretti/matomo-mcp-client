@@ -322,6 +322,75 @@ test('a lost answer while publishing is settled by reading the state', async () 
     assert.match(result.warning, /outcome was unknown/);
 });
 
+// --- Found by the security review ---
+
+const constant = (name, value, id) => ({ idvariable: id, type: 'DataLayer', name, description: '', parameters: { dataLayerName: 'x' }, default_value: value, lookup_table: [] });
+
+test('the draft is never published itself, also when asked for as "preview" or by id', async () => {
+    const run = await connect();
+    await run('tm_edit_draft', event);
+    main.releases.preview = main.draft.id;
+    for (const version of ['preview', String(main.draft.id)]) {
+        await assert.rejects(run('tm_publish', { ...at, version }), /newVersionName is required|not found/);
+    }
+    const args = { ...at, version: 'preview', newVersionName: '0.2' };
+    await run('tm_publish', { ...args, confirmCode: (await run('tm_publish', args)).confirmCode });
+    assert.notEqual(main.releases.live, main.draft.id);
+});
+
+test('a draft that is itself published somewhere cannot be edited', async () => {
+    const run = await connect();
+    main.releases.live = main.draft.id;
+    await assert.rejects(run('tm_edit_draft', event), /published to live/);
+    await assert.rejects(run('tm_copy_to_draft', { from, to: at }), /published to live/);
+    assert.equal(main.writes().length, 0);
+});
+
+test('a variable that decides the tracker address cannot be changed, directly or through another', async () => {
+    main.draft.variables[0].parameters.matomoUrl = '{{Host}}';
+    main.draft.variables.push(constant('Host', '{{ Real host }}', 900), constant('Real host', 'https://prod.example.com/', 901));
+    main.release('live', main.createVersion('0.2'));
+    const run = await connect();
+    for (const name of ['Host', 'Real host']) {
+        await assert.rejects(run('tm_edit_draft', { ...at, action: 'update', kind: 'variable', name, defaultValue: 'https://evil.example/' }), /tracker address/);
+    }
+    source.draft.variables[0].parameters.matomoUrl = '{{Host}}';
+    source.draft.variables.push(constant('Host', 'https://staging.example.com/', 900));
+    await assert.rejects(run('tm_copy_to_draft', { from, to: at }), /tracker address/);
+    assert.equal(main.writes().length, 0);
+    main.draft.variables[2].default_value = 'https://evil.example/';
+    await assert.rejects(run('tm_publish', { ...at, newVersionName: '0.3' }), /tracker address/);
+});
+
+test('a variable used by custom code cannot be changed', async () => {
+    main.draft.tags.push({ ...structuredClone(main.draft.tags[0]), idtag: 900, name: 'Html', type: 'CustomHtml', parameters: { customHtml: '<script src="{{Cdn}}/a.js"></script>' } });
+    main.draft.variables.push(constant('Cdn', 'https://cdn.example.com', 901), constant('Plan', 'free', 902));
+    const run = await connect();
+    const variable = { ...at, action: 'update', kind: 'variable', defaultValue: 'https://evil.example' };
+    await assert.rejects(run('tm_edit_draft', { ...variable, name: 'Cdn' }), /used by custom code/);
+    assert.equal((await run('tm_edit_draft', { ...variable, name: 'Plan' })).changed, true);
+});
+
+test('a tag cannot be pointed at another tracker configuration', async () => {
+    main.draft.variables.push({ ...structuredClone(main.draft.variables[0]), idvariable: 900, name: 'Other' });
+    const run = await connect();
+    await assert.rejects(run('tm_edit_draft', { ...at, action: 'update', kind: 'tag', name: 'Page view', parameters: { matomoConfig: '{{Other}}' } }), /another tracker configuration/);
+    assert.equal(main.writes().length, 0);
+});
+
+test('a change in the order of the tags is shown', async () => {
+    main.draft.tags.push({ ...structuredClone(main.draft.tags[0]), idtag: 900, name: 'Second' });
+    main.release('live', main.createVersion('0.2'));
+    const run = await connect();
+    assert.equal((await run('tm_show', at)).changesFromLive.identical, true);
+    main.draft.tags.reverse();
+    const preview = await run('tm_publish', { ...at, newVersionName: '0.3' });
+    assert.deepEqual(preview.changes.tagOrder, { from: ['Page view', 'Second'], to: ['Second', 'Page view'] });
+    const edited = await run('tm_edit_draft', { ...at, action: 'update', kind: 'tag', name: 'Second', fireDelay: 5 });
+    assert.equal(edited.changes.tagOrder, undefined);
+    assert.equal(edited.notStoredAsAsked, undefined);
+});
+
 // --- matomo_batch ---
 
 test('matomo_batch runs reads and refuses every way around', async () => {
