@@ -4,6 +4,7 @@
 // differ between versions, and unknown parameters are dropped.
 
 import http from 'node:http';
+import https from 'node:https';
 
 const CONFIG_PARAMS = ['matomoUrl', 'idSite', 'disableCookies', 'enableHeartBeatTimer', 'jsEndpoint', 'customRequestProcessing'];
 const TYPES = {
@@ -160,8 +161,8 @@ export class FakeMatomo {
 
     // hooks[action] = 'lose' (do it, never answer), 'drop' (never do it, never
     // answer) or a function run before the call.
-    async start() {
-        this.server = http.createServer((request, response) => {
+    async start(tls) {
+        const answerRequest = (request, response) => {
             let text = '';
             request.on('data', chunk => { text += chunk; });
             request.on('end', () => {
@@ -175,9 +176,10 @@ export class FakeMatomo {
                 if (hook === 'lose') return;
                 response.end(JSON.stringify(answer));
             });
-        });
+        };
+        this.server = tls ? https.createServer(tls, answerRequest) : http.createServer(answerRequest);
         await new Promise(resolve => this.server.listen(0, '127.0.0.1', resolve));
-        this.url = `http://127.0.0.1:${this.server.address().port}`;
+        this.url = `${tls ? 'https' : 'http'}://127.0.0.1:${this.server.address().port}`;
         return this;
     }
 

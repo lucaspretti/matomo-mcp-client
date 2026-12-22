@@ -1,10 +1,30 @@
 // HTTP client for the Matomo API, plus the rule of what counts as a read.
 
 import fetch from 'node-fetch';
+import { readFileSync } from 'node:fs';
 import https from 'node:https';
+import tls from 'node:tls';
 
-// Allow self-signed certificates (common for internal servers)
-const httpsAgent = new https.Agent({ rejectUnauthorized: false });
+// The server's certificate is always verified: the token can publish code, so it
+// must not reach a server that cannot prove who it is. Trusted are Node's own
+// authorities, the ones of the operating system (where a company's internal
+// authority usually is) and the ones in caFile. There is no way to turn it off:
+// for a self-signed certificate, caFile is that certificate.
+function trustedAuthorities(caFile) {
+    // Before Node 22.15 there is no getCACertificates, so no system store.
+    const known = tls.getCACertificates
+        ? [...tls.getCACertificates('default'), ...tls.getCACertificates('system')]
+        : [...tls.rootCertificates];
+    return [...new Set(known), ...(caFile ? [readCaFile(caFile)] : [])];
+}
+
+export function readCaFile(path) {
+    const pem = readFileSync(path, 'utf8');
+    if (!pem.includes('-----BEGIN CERTIFICATE-----')) throw new Error('it has no PEM certificate');
+    return pem;
+}
+
+const isCertificateError = error => /^(UNABLE_TO_|SELF_SIGNED_|DEPTH_ZERO_|CERT_|ERR_TLS_CERT_)/.test(error.code || '');
 
 // Only these method names are reads. Anything else is treated as a write: it is
 // never retried and matomo_batch refuses it. The list says what is allowed, so an
@@ -68,7 +88,8 @@ export function encodeParams(params) {
     return out;
 }
 
-export function createMatomoClient({ host, token, timeout = 30000, retryCount = 3, retryDelay = 1000 }) {
+export function createMatomoClient({ host, token, timeout = 30000, retryCount = 3, retryDelay = 1000, caFile }) {
+    const httpsAgent = host.startsWith('https:') ? new https.Agent({ ca: trustedAuthorities(caFile) }) : undefined;
     return async function callMatomoAPI(method, params = {}) {
         const url = `${host.replace(/\/$/, '')}/index.php`;
         const requestId = `matomo-${method}-${Date.now()}`;
@@ -102,7 +123,7 @@ export function createMatomoClient({ host, token, timeout = 30000, retryCount = 
                         'User-Agent': 'Matomo-MCP-Server/2.0'
                     },
                     body,
-                    agent: url.startsWith('https:') ? httpsAgent : undefined,
+                    agent: httpsAgent,
                     signal: controller.signal
                 });
 
@@ -127,6 +148,12 @@ export function createMatomoClient({ host, token, timeout = 30000, retryCount = 
 
             } catch (error) {
                 lastError = error;
+
+                if (isCertificateError(error)) {
+                    lastError = new Error(`The certificate of ${new URL(host).host} is not trusted (${error.code}). If its authority is internal, set MATOMO_CA_FILE to a PEM file with it`);
+                    console.error(`[${requestId}] ${lastError.message}`);
+                    break;
+                }
 
                 if (error.name === 'AbortError') {
                     console.error(`[${requestId}] Timeout after ${timeout}ms (attempt ${attempt}/${attempts})`);

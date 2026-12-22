@@ -3,7 +3,7 @@
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
-import { buildBulkParams, createMatomoClient, isReadMethod } from './matomo-api.js';
+import { buildBulkParams, createMatomoClient, isReadMethod, readCaFile } from './matomo-api.js';
 import { ACCESS_LEVELS, createTagManager } from './tag-manager.js';
 
 // Configuration from arguments or environment variables
@@ -30,6 +30,9 @@ const config = {
     retryDelay: parseInt(args.find(arg => arg.startsWith('--retry-delay='))?.split('=')[1]) ||
         parseInt(process.env.RETRY_DELAY) ||
         1000,
+
+    // Extra authorities for the servers' certificates, in one PEM file
+    caFile: process.env.MATOMO_CA_FILE || undefined,
 
     // Tag Manager: what may be written, and where. Environment only, so that a
     // tool call can never change it.
@@ -66,6 +69,14 @@ function validateConfig() {
         }
     }
 
+    if (config.caFile) {
+        try {
+            readCaFile(config.caFile);
+        } catch (error) {
+            errors.push(`MATOMO_CA_FILE cannot be used: ${error.message}`);
+        }
+    }
+
     if (!ACCESS_LEVELS.includes(config.tmAccess)) {
         errors.push(`MATOMO_TM_ACCESS must be one of ${ACCESS_LEVELS.join(', ')}`);
     }
@@ -96,17 +107,22 @@ console.error('Matomo MCP Server configuration:', {
 // MATOMO API CLIENT
 // ============================================================================
 
-const connection = { timeout: config.timeout, retryCount: config.retryCount, retryDelay: config.retryDelay };
-const callMatomoAPI = createMatomoClient({ host: config.matomoHost || '', token: config.matomoToken, ...connection });
+// Filled at startup, once the config is known to be valid.
+let callMatomoAPI;
+let callSource;
 
-// The source server is read, never written, whatever its token allows.
-const sourceClient = config.sourceHost && config.sourceToken
-    ? createMatomoClient({ host: config.sourceHost, token: config.sourceToken, ...connection })
-    : undefined;
-const callSource = sourceClient && ((method, params) => {
-    if (!isReadMethod(method)) throw new Error(`Refused: ${method} on the source server, which is read only`);
-    return sourceClient(method, params);
-});
+function connectToMatomo() {
+    const { matomoHost, matomoToken, sourceHost, sourceToken, timeout, retryCount, retryDelay, caFile } = config;
+    const connection = { timeout, retryCount, retryDelay, caFile };
+    callMatomoAPI = createMatomoClient({ host: matomoHost, token: matomoToken, ...connection });
+    if (!sourceHost) return;
+    // The source server is read, never written, whatever its token allows.
+    const sourceClient = createMatomoClient({ host: sourceHost, token: sourceToken, ...connection });
+    callSource = (method, params) => {
+        if (!isReadMethod(method)) throw new Error(`Refused: ${method} on the source server, which is read only`);
+        return sourceClient(method, params);
+    };
+}
 
 // Helper to build standard response
 function jsonResponse(data) {
@@ -853,6 +869,7 @@ Environment variables:
   REQUEST_TIMEOUT           Request timeout in ms
   RETRY_COUNT               Retry attempts
   RETRY_DELAY               Initial retry delay in ms
+  MATOMO_CA_FILE            PEM file with extra certificate authorities to trust
   MATOMO_TM_ACCESS          Tag Manager tools: read (default), draft or publish
   MATOMO_TM_SITES           Site IDs whose containers may be written, comma-separated
   MATOMO_TM_ALLOW_TYPES     Extra tag/trigger/variable types to accept, comma-separated
@@ -870,6 +887,7 @@ Environment variables:
         process.exit(1);
     }
 
+    connectToMatomo();
     registerTagManager();
 
     console.error(`Starting Matomo MCP Server | ${config.matomoHost} | ${TOOLS.length} tools`);

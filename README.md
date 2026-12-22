@@ -16,7 +16,7 @@ In other words: it's an **MCP server** (tools over stdio) and a **Matomo API cli
 - Docker ready or run with Node.js
 - Credentials stay local, never sent to third parties
 - Retry logic with exponential backoff and timeout handling
-- Supports self-signed certificates (common for internal servers)
+- The server's TLS certificate is always verified, with support for internal authorities
 
 ## Installation
 
@@ -52,11 +52,25 @@ Copy `.env.example` to `.env` and fill in your values:
 | `REQUEST_TIMEOUT` | No | Request timeout in ms (default: 30000) |
 | `RETRY_COUNT` | No | Retry attempts (default: 3) |
 | `RETRY_DELAY` | No | Initial retry delay in ms (default: 1000) |
+| `MATOMO_CA_FILE` | No | PEM file with extra certificate authorities to trust, see below |
 | `MATOMO_TM_ACCESS` | No | Tag Manager tools: `read` (default), `draft` or `publish` |
 | `MATOMO_TM_SITES` | For writes | Site IDs whose containers may be written, comma-separated. Empty: none |
 | `MATOMO_TM_ALLOW_TYPES` | No | Extra tag, trigger or variable types to accept, comma-separated |
 | `MATOMO_SOURCE_HOST` | No | A second Matomo, only ever read, to compare with or copy from |
 | `MATOMO_SOURCE_TOKEN_AUTH` | No | API token of the second Matomo |
+
+### Certificates
+
+The certificate of the Matomo server is always verified. Trusted are Node's own
+authorities and, from Node 22.15, the ones of the operating system, so an internal
+authority that your computer already trusts needs nothing more.
+
+Otherwise, and in Docker, set `MATOMO_CA_FILE` to a PEM file with the authority. For
+a self-signed certificate, that file is the certificate itself. In Docker the file
+has to be mounted: `-v /path/ca.pem:/ca.pem:ro -e MATOMO_CA_FILE=/ca.pem`.
+
+Earlier versions accepted any certificate. If the connection stops working after an
+update, the error says so and names this setting.
 
 ### MCP Client Configuration
 
