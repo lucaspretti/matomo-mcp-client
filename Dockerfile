@@ -11,7 +11,7 @@ COPY package*.json ./
 RUN npm ci --only=production
 
 # Copy application code
-COPY matomo-mcp-client.js ./
+COPY matomo-mcp-client.js matomo-api.js tag-manager.js ./
 
 # Create non-root user for security
 RUN addgroup -g 1001 -S mcpuser && \

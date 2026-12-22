@@ -15,4 +15,4 @@
 - [ ] Code follows the existing style of the project
 - [ ] Self-reviewed the diff before opening
 - [ ] `npm ci` passes locally
-- [ ] `node --check matomo-mcp-client.js` passes
+- [ ] `npm test` passes

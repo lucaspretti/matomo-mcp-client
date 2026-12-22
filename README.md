@@ -6,6 +6,7 @@ An MCP (Model Context Protocol) server that acts as a client to the Matomo Analy
 In other words: it's an **MCP server** (tools over stdio) and a **Matomo API client** (HTTP requests) in one.
 
 - Direct connection to your Matomo instance, no remote proxy
+- Tag Manager tools: read, compare, edit the draft, copy between containers, publish. Read-only unless you allow more
 - 23 analytics tools: traffic, pages, search, performance, traffic sources, bulk batching, row evolution, segment discovery, and Live-API-backed counting
 - Segment filtering on every time-based tool, including a `device` shortcut for mobile/desktop slicing
 - `matomo_count_visits_by_segment` bypasses the segment-archiving trap (works even when the API token lacks `process_new_segment`)
@@ -15,7 +16,7 @@ In other words: it's an **MCP server** (tools over stdio) and a **Matomo API cli
 - Docker ready or run with Node.js
 - Credentials stay local, never sent to third parties
 - Retry logic with exponential backoff and timeout handling
-- Supports self-signed certificates (common for internal servers)
+- The server's TLS certificate is always verified, with support for internal authorities
 
 ## Installation
 
@@ -51,6 +52,25 @@ Copy `.env.example` to `.env` and fill in your values:
 | `REQUEST_TIMEOUT` | No | Request timeout in ms (default: 30000) |
 | `RETRY_COUNT` | No | Retry attempts (default: 3) |
 | `RETRY_DELAY` | No | Initial retry delay in ms (default: 1000) |
+| `MATOMO_CA_FILE` | No | PEM file with extra certificate authorities to trust, see below |
+| `MATOMO_TM_ACCESS` | No | Tag Manager tools: `read` (default), `draft` or `publish` |
+| `MATOMO_TM_SITES` | For writes | Site IDs whose containers may be written, comma-separated. Empty: none |
+| `MATOMO_TM_ALLOW_TYPES` | No | Extra tag, trigger or variable types to accept, comma-separated |
+| `MATOMO_SOURCE_HOST` | No | A second Matomo, only ever read, to compare with or copy from |
+| `MATOMO_SOURCE_TOKEN_AUTH` | No | API token of the second Matomo |
+
+### Certificates
+
+The certificate of the Matomo server is always verified. Trusted are Node's own
+authorities and, from Node 22.15, the ones of the operating system, so an internal
+authority that your computer already trusts needs nothing more.
+
+Otherwise, and in Docker, set `MATOMO_CA_FILE` to a PEM file with the authority. For
+a self-signed certificate, that file is the certificate itself. In Docker the file
+has to be mounted: `-v /path/ca.pem:/ca.pem:ro -e MATOMO_CA_FILE=/ca.pem`.
+
+Earlier versions accepted any certificate. If the connection stops working after an
+update, the error says so and names this setting.
 
 ### MCP Client Configuration
 
@@ -136,8 +156,40 @@ Restart your MCP client after saving the configuration.
 |---|---|
 | `matomo_count_visits_by_segment` | Count visits matching any segment via the Live API, bypassing segment archiving. Returns `{visits, byDevice, byCountryTop10}`. Use when aggregate endpoints return zero. |
 | `matomo_list_segments` | List pre-defined (saved) segments. Those with `auto_archive=1` are always safe to query; ad-hoc segments may silently return 0 on locked-down tokens. |
-| `matomo_batch` | Run multiple API methods in one HTTP round-trip via `API.getBulkRequest`. Great for multi-panel reports. |
+| `matomo_batch` | Run multiple API methods in one HTTP round-trip via `API.getBulkRequest`. Great for multi-panel reports. Read methods only (`get`, `is`, `has`, `export`). |
 | `matomo_get_row_evolution` | Time-series of a specific row label across periods (e.g. daily visits for one URL over 30 days). |
+
+### Tag Manager
+| Tool | Needs | Description |
+|---|---|---|
+| `matomo_tm_containers` | `read` | Containers of a site, their versions, and what is published in each environment |
+| `matomo_tm_show` | `read` | Tags, triggers and variables of the draft or a version, and the changes from live |
+| `matomo_tm_compare` | `read` | Differences between two containers or versions, also across two servers |
+| `matomo_tm_edit_draft` | `draft` | Add or update one tag, trigger or variable in the draft |
+| `matomo_tm_copy_to_draft` | `draft` | Replace a draft with the configuration of another container |
+| `matomo_tm_publish` | `publish` | Publish the draft, or an older version to roll back |
+
+The token also needs write access to the site in Matomo and, to publish to live,
+the "Publish Live Container" capability.
+
+How the writing tools stay safe:
+
+- A tool above the level in `MATOMO_TM_ACCESS` is not even listed, and a site
+  outside `MATOMO_TM_SITES` is refused. `siteId` is always required.
+- **Editing never publishes.** What changed is read back from Matomo.
+- **Publishing takes two calls.** The first changes nothing and returns the exact
+  differences and a `confirmCode`. The second needs that code, and is refused if
+  anything changed in between. The code does not prove that a person agreed, so
+  the tool is also marked as destructive and as needing the person's ok each time.
+- Refused: custom HTML and JavaScript, third-party tags (both can be accepted by
+  type with `MATOMO_TM_ALLOW_TYPES`), and any change to where the tracker loads
+  from or sends its visits, also through a variable that these use.
+- A copy keeps the target's own Matomo address and site, and saves the old draft
+  as a backup version. Settings of the container itself are not copied.
+- A write is sent once, never retried. If the answer is lost, the tool reads the
+  state and reports what is there.
+
+Deleting is not offered.
 
 ## Common Parameters
 
@@ -251,6 +303,11 @@ MCP Client (Claude Desktop/Code) <-> matomo-mcp-client (stdio) <-> Matomo API (H
 1. MCP client sends tool calls via stdio
 2. Server translates to Matomo API requests (POST with token in body)
 3. Results returned as JSON to the MCP client
+
+## Tests
+
+`npm test` runs the real server over stdio against a fake Matomo on localhost. It
+needs no network and no token.
 
 ## Credits
 
